@@ -1,0 +1,49 @@
+namespace hello
+
+/// A direct invocation: `aws lambda invoke --payload '{"name":"Ada"}'`, synchronous
+/// (`RequestResponse`) or asynchronous (`Event`). Lambda delivers both the same way; only a
+/// synchronous caller reads the reply.
+@derive(std.Json)
+pub struct Greeting {
+    pub name: str
+    pub excited: bool = false
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub message: str
+    pub request_id: str
+    pub remaining_ms: i64
+}
+
+@derive(Copy, Show)
+pub enum GreetError {
+    EmptyName
+}
+
+pub fn greet(g: Greeting, ctx: lambda.Context) -> Reply needs { std.sys.Clock } fails { GreetError } {
+    if g.name.trim().is_empty() { fail .EmptyName }
+    let mark = if g.excited { "!" } else { "." }
+    Reply {
+        message: "Hello, ${g.name}$mark"
+        request_id: ctx.request_id.clone()
+        remaining_ms: ctx.remaining().ns / 1_000_000
+    }
+}
+
+pub fn main() fails { lambda.RuntimeError } {
+    provide { std.sys.Host, lambda.Runtime.Live } {
+        lambda.run { g: Greeting, ctx => try greet(g, ctx) }?
+    }
+}
+
+test "greets by name" {
+    provide { lambda.Runtime.Memory, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        lambda.RuntimeCtrl.invoke(r#"{"name":"Ada","excited":true}"#)
+        lambda.RuntimeCtrl.invoke(r#"{"name":"  "}"#)
+        lambda.run { g: Greeting, ctx => try greet(g, ctx) }?
+        let out = lambda.RuntimeCtrl.outcomes()
+        assert out[0].text() is .Some(t) && t.starts_with(r#"{"message":"Hello, Ada!","request_id":"req-1""#)
+        assert out[1].report() is .Some(r) && r.error_type == "GreetError.EmptyName"
+    }
+}

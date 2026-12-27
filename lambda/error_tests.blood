@@ -1,0 +1,24 @@
+namespace lambda
+
+@derive(Show)
+priv enum SampleError {
+    Missing { key: str }
+    Denied
+}
+
+@derive(Show)
+priv struct Plain { why: str }
+
+test "an error report names the failure's type" {
+    let r = ErrorReport.from(SampleError.Missing { key: "k" })
+    assert r.error_type == "SampleError.Missing"
+    assert r.error_message == "SampleError.Missing { key: k }"
+    let d: SampleError = .Denied
+    assert ErrorReport.from(d).error_type == "SampleError.Denied"
+    assert ErrorReport.from(Plain { why: "x" }).error_type == "Plain"
+}
+
+test "an error report encodes as Lambda expects" {
+    let r = ErrorReport.new("Bad", "it broke")
+    assert std.json.encode(r) == r#"{"errorType":"Bad","errorMessage":"it broke","stackTrace":[]}"#
+}

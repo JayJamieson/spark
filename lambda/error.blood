@@ -1,0 +1,50 @@
+namespace lambda
+
+/// Why talking to the Lambda Runtime API failed. These end the runtime loop: Lambda then
+/// restarts the execution environment, which is the documented way to recover.
+@derive(Show, Eq)
+pub enum RuntimeError {
+    /// A required environment variable is unset, such as `AWS_LAMBDA_RUNTIME_API`.
+    MissingEnv { name: str }
+    /// `AWS_LAMBDA_RUNTIME_API` is not a `host:port` this runtime can dial.
+    BadAddress { value: str }
+    /// A socket operation failed.
+    Io { op: str, detail: str }
+    /// The runtime API sent something that is not the HTTP/1.1 this client understands.
+    Protocol { detail: str }
+    /// The runtime API answered with an unexpected status code.
+    Status { op: str, status: u16, body: str }
+}
+
+/// An error as Lambda records it: `errorType` and `errorMessage`, with an optional stack.
+@derive(std.Json, Show, Eq)
+pub struct ErrorReport {
+    @std.Json(rename_all: "camelCase") pub error_type: str
+    pub error_message: str
+    pub stack_trace: Vec<str> = []
+}
+
+/// Builds an `ErrorReport` with no stack trace.
+pub fn ErrorReport.new(error_type: str, message: str) -> ErrorReport {
+    ErrorReport { error_type: error_type.clone(), error_message: message.clone() }
+}
+
+/// Reports any `Show` failure: `errorType` is its qualified name (`AppError.Missing` for
+/// `AppError.Missing { key: k }`) and `errorMessage` is the whole rendering.
+pub fn ErrorReport.from<E: Show>(e: E) -> ErrorReport {
+    let text = "$e"
+    ErrorReport { error_type: error_type_of(text), error_message: text }
+}
+
+/// The leading type path of a `Show` rendering: everything before the first space, `{` or `(`.
+priv fn error_type_of(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() {
+        let c = text.byte(end)
+        if c == ' ' || c == '{' || c == '(' { break }
+        end += 1
+    }
+    if end == 0 { return "Error" }
+    let name: view str = text[0..end]
+    name.to_owned()
+}

@@ -1,0 +1,8 @@
+namespace lambda
+
+test "the runtime API address parses as ip:port or localhost:port" {
+    assert parse_address("127.0.0.1:9001")?.port() == 9001
+    assert parse_address("localhost:8080")? == std.sys.SocketAddr.localhost(8080)
+    assert (try parse_address("runtime.internal:9001")).is_err()
+    assert (try parse_address("localhost:99999")).is_err()
+}

@@ -1,0 +1,295 @@
+namespace lambda.http
+
+/// An API Gateway HTTP API (payload format 2.0) or function URL request, as Lambda sends it.
+@derive(std.Json, Show, Eq)
+pub struct V2Request {
+    @std.Json(rename_all: "camelCase") pub version: str = ""
+    pub route_key: str = ""
+    pub raw_path: str = ""
+    pub raw_query_string: str = ""
+    pub cookies: Option<Vec<str>> = .None
+    pub headers: Option<Map<str, str>> = .None
+    pub query_string_parameters: Option<Map<str, str>> = .None
+    pub path_parameters: Option<Map<str, str>> = .None
+    pub stage_variables: Option<Map<str, str>> = .None
+    pub request_context: V2Context = V2Context {}
+    pub body: Option<str> = .None
+    pub is_base64_encoded: bool = false
+}
+
+@derive(std.Json, Show, Eq)
+pub struct V2Context {
+    @std.Json(rename_all: "camelCase") pub account_id: str = ""
+    pub api_id: str = ""
+    pub domain_name: str = ""
+    pub domain_prefix: str = ""
+    pub http: V2Http = V2Http {}
+    pub request_id: str = ""
+    pub route_key: str = ""
+    pub stage: str = ""
+    pub time: str = ""
+    pub time_epoch: u64 = 0
+    pub authorizer: Option<std.json.Value> = .None
+}
+
+@derive(std.Json, Show, Eq)
+pub struct V2Http {
+    @std.Json(rename_all: "camelCase") pub method: str = ""
+    pub path: str = ""
+    pub protocol: str = ""
+    pub source_ip: str = ""
+    pub user_agent: str = ""
+}
+
+/// An API Gateway REST API (or HTTP API payload format 1.0) request, as Lambda sends it.
+@derive(std.Json, Show, Eq)
+pub struct V1Request {
+    @std.Json(rename_all: "camelCase") pub resource: str = ""
+    pub path: str = ""
+    pub http_method: str = ""
+    pub headers: Option<Map<str, str>> = .None
+    pub multi_value_headers: Option<Map<str, Vec<str>>> = .None
+    pub query_string_parameters: Option<Map<str, str>> = .None
+    pub multi_value_query_string_parameters: Option<Map<str, Vec<str>>> = .None
+    pub path_parameters: Option<Map<str, str>> = .None
+    pub stage_variables: Option<Map<str, str>> = .None
+    pub request_context: V1Context = V1Context {}
+    pub body: Option<str> = .None
+    pub is_base64_encoded: Option<bool> = .None
+}
+
+@derive(std.Json, Show, Eq)
+pub struct V1Context {
+    @std.Json(rename_all: "camelCase") pub account_id: str = ""
+    pub api_id: str = ""
+    pub domain_name: str = ""
+    pub request_id: str = ""
+    pub resource_path: str = ""
+    pub stage: str = ""
+    pub identity: V1Identity = V1Identity {}
+    pub authorizer: Option<std.json.Value> = .None
+}
+
+@derive(std.Json, Show, Eq)
+pub struct V1Identity {
+    @std.Json(rename_all: "camelCase") pub source_ip: str = ""
+    pub user_agent: Option<str> = .None
+}
+
+/// Just enough of a request to tell the two formats apart.
+@derive(std.Json)
+priv struct Probe {
+    @std.Json(rename_all: "camelCase") version: Option<str> = .None
+    http_method: Option<str> = .None
+}
+
+/// Decodes either payload format into a `Request`.
+pub fn decode(payload: [u8]) -> Request fails { std.json.Bad } {
+    let probe = std.json.decode_bytes<Probe>(payload)?
+    let v2 = probe.version == .Some("2.0") || (probe.http_method.is_none() && probe.version.is_none())
+    if v2 {
+        from_v2(std.json.decode_bytes<V2Request>(payload)?)?
+    } else {
+        from_v1(std.json.decode_bytes<V1Request>(payload)?)?
+    }
+}
+
+/// Converts a format 2.0 request.
+pub fn from_v2(move r: V2Request) -> Request fails { std.json.Bad } {
+    let headers: Vec<(str, str)> = []
+    if r.headers is .Some(h) {
+        let keys = h.keys_view()
+        let values = h.values_view()
+        for i in 0..keys.len() {
+            headers.push((keys[i].lower(), values[i].clone()))
+        }
+    }
+    let ctx = r.request_context
+    Request {
+        method: ctx.http.method.clone()
+        path: if r.raw_path.is_empty() { ctx.http.path.clone() } else { r.raw_path.clone() }
+        raw_query: r.raw_query_string.clone()
+        query: parse_query(r.raw_query_string)
+        headers
+        cookies: r.cookies.clone() ?? []
+        path_params: r.path_parameters.clone() ?? Map.new()
+        stage_vars: r.stage_variables.clone() ?? Map.new()
+        body: body_of(r.body, r.is_base64_encoded)?
+        source_ip: ctx.http.source_ip.clone()
+        user_agent: ctx.http.user_agent.clone()
+        request_id: ctx.request_id.clone()
+        stage: ctx.stage.clone()
+        route: r.route_key.clone()
+        authorizer: ctx.authorizer.clone()
+        format: .V2
+    }
+}
+
+/// Converts a format 1.0 request.
+pub fn from_v1(move r: V1Request) -> Request fails { std.json.Bad } {
+    let headers: Vec<(str, str)> = []
+    if r.multi_value_headers is .Some(m) {
+        let keys = m.keys_view()
+        let values = m.values_view()
+        for i in 0..keys.len() {
+            for v in values[i] {
+                headers.push((keys[i].lower(), v.clone()))
+            }
+        }
+    } else if r.headers is .Some(h) {
+        let keys = h.keys_view()
+        let values = h.values_view()
+        for i in 0..keys.len() {
+            headers.push((keys[i].lower(), values[i].clone()))
+        }
+    }
+    let query: Vec<(str, str)> = []
+    if r.multi_value_query_string_parameters is .Some(m) {
+        let keys = m.keys_view()
+        let values = m.values_view()
+        for i in 0..keys.len() {
+            for v in values[i] {
+                query.push((keys[i].clone(), v.clone()))
+            }
+        }
+    } else if r.query_string_parameters is .Some(q) {
+        let keys = q.keys_view()
+        let values = q.values_view()
+        for i in 0..keys.len() {
+            query.push((keys[i].clone(), values[i].clone()))
+        }
+    }
+    let cookies: Vec<str> = []
+    for h in headers {
+        if h.0 == "cookie" {
+            for part in h.1.split(";") {
+                let c = part.trim()
+                if !c.is_empty() { cookies.push(c) }
+            }
+        }
+    }
+    let ctx = r.request_context
+    Request {
+        method: r.http_method.clone()
+        path: r.path.clone()
+        raw_query: encode_query(query)
+        query
+        headers
+        cookies
+        path_params: r.path_parameters.clone() ?? Map.new()
+        stage_vars: r.stage_variables.clone() ?? Map.new()
+        body: body_of(r.body, r.is_base64_encoded ?? false)?
+        source_ip: ctx.identity.source_ip.clone()
+        user_agent: ctx.identity.user_agent.clone() ?? ""
+        request_id: ctx.request_id.clone()
+        stage: ctx.stage.clone()
+        route: r.resource.clone()
+        authorizer: ctx.authorizer.clone()
+        format: .V1
+    }
+}
+
+priv fn body_of(body: Option<str>, base64: bool) -> Vec<u8> fails { std.json.Bad } {
+    let .Some(text) = body else { return [] }
+    if !base64 { return std.bytes.of_str(text) }
+    std.enc.base64_decode_vec(text, .Standard) catch {
+        std.Malformed { .. } => fail bad_body()
+    }
+}
+
+priv fn bad_body() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some("body"), expected: "base64", found: .End }
+}
+
+/// Splits `a=1&b=x%20y` into decoded pairs. Pieces that do not decode are kept as sent.
+pub fn parse_query(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if raw.is_empty() { return out }
+    for part in raw.split("&") {
+        if part.is_empty() { continue }
+        let (k, v) = if (try part.find("=")) is .Ok(eq) {
+            let k: view str = part[0..eq]
+            let v: view str = part[eq + 1..]
+            (k.to_owned(), v.to_owned())
+        } else {
+            (part.clone(), "")
+        }
+        out.push((form_decode(k), form_decode(v)))
+    }
+    out
+}
+
+priv fn form_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+priv fn encode_query(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        std.enc.push_percent(mut out, pairs[i].0, .Query)
+        out.push("=")
+        std.enc.push_percent(mut out, pairs[i].1, .Query)
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct V2Response {
+    @std.Json(rename_all: "camelCase") status_code: u16
+    @std.Json(omit_empty: true) headers: Map<str, str>
+    @std.Json(omit_empty: true) cookies: Vec<str>
+    body: str
+    is_base64_encoded: bool
+}
+
+@derive(std.Json)
+priv struct V1Response {
+    @std.Json(rename_all: "camelCase") status_code: u16
+    @std.Json(omit_empty: true) multi_value_headers: Map<str, Vec<str>>
+    body: str
+    is_base64_encoded: bool
+}
+
+/// Encodes `r` in the payload format the request came in. A body that is not UTF-8 is sent
+/// base64-encoded.
+pub fn encode(r: Response, format: Format) -> str {
+    let text = std.bytes.is_valid_utf8(r.body)
+    let body = if text { std.text.from_utf8_lossy(r.body) } else { std.enc.base64_str(r.body, .Standard) }
+    match format {
+        .V2 => {
+            let headers: Map<str, str> = Map.new()
+            for h in r.headers {
+                let joined = match headers.lookup(h.0) {
+                    .Some(prev) => "$prev, ${h.1}"
+                    .None => h.1.clone()
+                }
+                headers.insert(h.0.clone(), joined)
+            }
+            std.json.encode(V2Response {
+                status_code: r.status
+                headers
+                cookies: r.cookies.clone()
+                body
+                is_base64_encoded: !text
+            })
+        }
+        .V1 => {
+            let multi: Map<str, Vec<str>> = Map.new()
+            for h in r.headers {
+                multi.push_entry(h.0.clone(), h.1.clone())
+            }
+            for c in r.cookies {
+                multi.push_entry("set-cookie", c.clone())
+            }
+            std.json.encode(V1Response {
+                status_code: r.status
+                multi_value_headers: multi
+                body
+                is_base64_encoded: !text
+            })
+        }
+    }
+}

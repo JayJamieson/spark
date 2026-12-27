@@ -1,0 +1,20 @@
+{
+  "version": "2.0",
+  "routeKey": "$default",
+  "rawPath": "/todos",
+  "rawQueryString": "",
+  "headers": { "content-type": "application/json", "host": "abc.lambda-url.us-east-1.on.aws" },
+  "requestContext": {
+    "accountId": "123456789012",
+    "apiId": "abc",
+    "domainName": "abc.lambda-url.us-east-1.on.aws",
+    "http": { "method": "POST", "path": "/todos", "protocol": "HTTP/1.1", "sourceIp": "203.0.113.1", "userAgent": "curl/8.0" },
+    "requestId": "c6af9ac6-7b61-11e6-9a41-93e8deadbeef",
+    "routeKey": "$default",
+    "stage": "$default",
+    "time": "01/Jan/2026:12:00:00 +0000",
+    "timeEpoch": 1767268800000
+  },
+  "body": "eyJ0aXRsZSI6InNoaXAgaXQifQ==",
+  "isBase64Encoded": true
+}

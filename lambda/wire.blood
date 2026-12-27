@@ -1,0 +1,179 @@
+namespace lambda.wire
+
+/// The largest response head (status line and headers) the runtime client accepts.
+pub const MAX_HEAD: u64 = 64 * 1024
+
+/// One HTTP/1.1 response from the Runtime API.
+@derive(Show, Eq)
+pub struct Response {
+    pub status: u16
+    /// Header names as sent; look them up with `header`, which ignores case.
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// The first header named `name`, ignoring ASCII case.
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    let want = name.lower()
+    for h in r.headers {
+        if h.0.lower() == want { return .Some(h.1.clone()) }
+    }
+    .None
+}
+
+/// What `parse` made of the bytes read so far.
+pub enum Parsed {
+    /// More bytes are needed.
+    Incomplete
+    /// A whole response.
+    Done(Response)
+}
+
+/// Serializes one HTTP/1.1 request. The client opens a connection per request, so it always
+/// asks the server to close it.
+pub fn request(method: str, host: str, path: str, headers: [(str, str)], body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("$method $path HTTP/1.1\r\nHost: $host\r\nUser-Agent: blood-lambda/0.1\r\nConnection: close\r\n")
+    for h in headers {
+        out.push_str("${h.0}: ${h.1}\r\n")
+    }
+    if method != "GET" || body.len() > 0 {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Parses `buf` as one response. `eof` says the peer has closed, so a body with no framing ends
+/// here and a short one is an error. Bodies over `max_body` bytes are refused.
+pub fn parse(buf: [u8], eof: bool, max_body: u64) -> Parsed fails { lambda.RuntimeError } {
+    let .Some(head_end) = find(buf, b"\r\n\r\n", 0) else {
+        if buf.len() > MAX_HEAD { fail protocol("response head exceeds ${MAX_HEAD} bytes") }
+        if eof { fail protocol("connection closed before the response head ended") }
+        return .Incomplete
+    }
+    let head = std.text.from_utf8_slice(buf[0..head_end]) catch {
+        std.Malformed { .. } => fail protocol("response head is not UTF-8")
+    }
+    let lines = head.split("\r\n")
+    let status = parse_status_line(lines[0])?
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line: view str = lines[i]
+        let colon = line.find(":") catch { NotFound { .. } => fail protocol("header line has no colon") }
+        let name: view str = line[0..colon]
+        let value: view str = line[colon + 1..]
+        headers.push((name.trim(), value.trim()))
+    }
+    let resp = Response { status, headers, body: [] }
+    let rest: [u8] = buf[head_end + 4..]
+    if is_chunked(resp) {
+        let .Some(body) = dechunk(rest, max_body)? else {
+            if eof { fail protocol("connection closed inside a chunked body") }
+            return .Incomplete
+        }
+        resp.body = body
+        return .Done(resp)
+    }
+    if resp.header("content-length") is .Some(text) {
+        let len = std.num.parse_u64(text) catch {
+            _ => fail protocol("bad Content-Length: $text")
+        }
+        if len > max_body { fail protocol("body of $len bytes exceeds the $max_body byte limit") }
+        if rest.len() < len {
+            if eof { fail protocol("connection closed after ${rest.len()} of $len body bytes") }
+            return .Incomplete
+        }
+        resp.body = rest[0..len].to_vec()
+        return .Done(resp)
+    }
+    // No framing: the body runs to the end of the connection.
+    if rest.len() > max_body { fail protocol("body exceeds the $max_body byte limit") }
+    if !eof { return .Incomplete }
+    resp.body = rest.to_vec()
+    .Done(resp)
+}
+
+priv fn protocol(detail: str) -> lambda.RuntimeError {
+    lambda.RuntimeError.Protocol { detail: detail.clone() }
+}
+
+priv fn parse_status_line(line: str) -> u16 fails { lambda.RuntimeError } {
+    if !line.starts_with("HTTP/1.") || line.len() < 12 || line.byte(8) != ' ' {
+        fail protocol("bad status line: $line")
+    }
+    let code: u16 = 0
+    for i in 9..12 {
+        let c = line.byte(i)
+        if c < '0' || c > '9' { fail protocol("bad status code in: $line") }
+        code = code * 10 + (c - '0').to_u16()
+    }
+    code
+}
+
+priv fn is_chunked(r: Response) -> bool {
+    if r.header("transfer-encoding") is .Some(te) {
+        return te.lower().contains("chunked")
+    }
+    false
+}
+
+/// Decodes a whole chunked body, or `.None` while more bytes are needed. Trailers are skipped.
+priv fn dechunk(buf: [u8], max_body: u64) -> Option<Vec<u8>> fails { lambda.RuntimeError } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let .Some(line_end) = find(buf, b"\r\n", at) else { return .None }
+        let size = parse_chunk_size(buf[at..line_end])?
+        at = line_end + 2
+        if size == 0 {
+            // Skip trailer lines up to the blank line that ends the message.
+            loop {
+                let .Some(end) = find(buf, b"\r\n", at) else { return .None }
+                if end == at { return .Some(std.bytes.Bytes.into_vec(move out)) }
+                at = end + 2
+            }
+        }
+        if out.len() + size > max_body { fail protocol("chunked body exceeds the $max_body byte limit") }
+        if buf.len() < at + size + 2 { return .None }
+        out.push_bytes(buf[at..at + size])
+        if buf[at + size] != '\r' || buf[at + size + 1] != '\n' { fail protocol("chunk is not followed by CRLF") }
+        at += size + 2
+    }
+}
+
+priv fn parse_chunk_size(line: [u8]) -> u64 fails { lambda.RuntimeError } {
+    let n: u64 = 0
+    let digits: u64 = 0
+    for c in line {
+        if c == ';' || c == ' ' { break }
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            fail protocol("bad chunk size")
+        }
+        if digits >= 15 { fail protocol("chunk size too large") }
+        n = n * 16 + d
+        digits += 1
+    }
+    if digits == 0 { fail protocol("empty chunk size") }
+    n
+}
+
+/// The offset of the first `needle` in `hay` at or after `from`.
+priv fn find(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0 || hay.len() < needle.len() { return .None }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        if hay[i] == needle[0] && hay[i..i + needle.len()].eq(needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}

@@ -1,0 +1,98 @@
+namespace lambda
+
+@derive(std.Json)
+priv struct Greeting { name: str }
+
+@derive(std.Json)
+priv struct Reply { message: str }
+
+@derive(Copy, Show)
+priv enum GreetError {
+    EmptyName
+}
+
+priv fn greet(g: Greeting, ctx: Context) -> Reply fails { GreetError } {
+    if g.name.is_empty() { fail .EmptyName }
+    Reply { message: "hello ${g.name} from ${ctx.function_name}" }
+}
+
+test "run decodes, calls and encodes each invocation" {
+    provide { Runtime.Memory, std.sys.Stdio.Null } {
+        RuntimeCtrl.invoke(r#"{"name":"ada"}"#)
+        RuntimeCtrl.invoke(r#"{"name":"grace","extra":1}"#)
+        run { g: Greeting, ctx => try greet(g, ctx) }?
+        let out = RuntimeCtrl.outcomes()
+        assert out.len() == 2
+        assert out[0].text() == .Some(r#"{"message":"hello ada from test"}"#)
+        assert RuntimeCtrl.outcome("req-2") is .Some(o) && o.text() == .Some(r#"{"message":"hello grace from test"}"#)
+    }
+}
+
+test "a handler failure is reported and the loop carries on" {
+    provide { Runtime.Memory, std.sys.Stdio.Null } {
+        RuntimeCtrl.invoke(r#"{"name":""}"#)
+        RuntimeCtrl.invoke(r#"{"name":"ada"}"#)
+        run { g: Greeting, ctx => try greet(g, ctx) }?
+        let out = RuntimeCtrl.outcomes()
+        assert out[0].report() is .Some(r) && r.error_type == "GreetError.EmptyName"
+        assert out[1].text().is_some()
+    }
+}
+
+test "a payload that does not decode is an invalid event" {
+    provide { Runtime.Memory, std.sys.Stdio.Null } {
+        RuntimeCtrl.invoke(r#"{"nom":"ada"}"#)
+        run { g: Greeting, ctx => try greet(g, ctx) }?
+        assert RuntimeCtrl.outcomes()[0].report() is .Some(r) && r.error_type == "Runtime.InvalidEvent"
+        let msg = RuntimeCtrl.outcomes()[0].report() ?? ErrorReport.new("", "")
+        assert msg.error_message == "event does not match the handler's type: field `name`: expected str, found Token.Missing at 1:1 (byte 0)"
+    }
+}
+
+test "run_bytes passes payloads through untouched" {
+    provide { Runtime.Memory, std.sys.Stdio.Null } {
+        RuntimeCtrl.invoke("not json")
+        run_bytes { payload, _ => try upper(payload) }?
+        assert RuntimeCtrl.outcomes()[0].text() == .Some("NOT JSON")
+    }
+}
+
+priv fn upper(payload: [u8]) -> Vec<u8> fails { std.Malformed } {
+    std.bytes.of_str(std.text.from_utf8_slice(payload)?.upper())
+}
+
+test "run_async answers null" {
+    provide { Runtime.Memory, std.sys.Stdio.Null } {
+        RuntimeCtrl.invoke(r#"{"name":"ada"}"#)
+        run_async { g: Greeting, _ => try check_name(g) }?
+        assert RuntimeCtrl.outcomes()[0].text() == .Some("null")
+    }
+}
+
+priv fn check_name(g: Greeting) fails { GreetError } {
+    if g.name.is_empty() { fail .EmptyName }
+}
+
+test "a JSON value handler takes any payload" {
+    provide { Runtime.Memory, std.sys.Stdio.Null } {
+        RuntimeCtrl.invoke(r#"{"a":[1,true,null]}"#)
+        run { v: std.json.Value, _ => ok(v.clone()) }?
+        assert RuntimeCtrl.outcomes()[0].text() == .Some(r#"{"a":[1,true,null]}"#)
+    }
+}
+
+test "fail_init reports a start-up failure" {
+    provide { Runtime.Memory, std.sys.Stdio.Null } {
+        fail_init(GreetError.EmptyName)?
+        assert RuntimeCtrl.outcomes()[0] is .InitError { report } && report.error_type == "GreetError.EmptyName"
+    }
+}
+
+test "remaining time counts down to the deadline" {
+    provide { std.sys.Clock.Fixed } {
+        let c = Context { request_id: "r", deadline_ms: 1_500 }
+        assert c.remaining() == std.time.millis(1_500)
+        let late = Context { request_id: "r", deadline_ms: 0 }
+        assert late.remaining() == std.time.millis(0)
+    }
+}

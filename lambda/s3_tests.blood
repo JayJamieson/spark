@@ -1,0 +1,64 @@
+namespace lambda.s3
+
+/// The `s3-put` sample from the Lambda console, with a key that needs decoding.
+priv const PUT: str = r#"{
+  "Records": [
+    {
+      "eventVersion": "2.0",
+      "eventSource": "aws:s3",
+      "awsRegion": "us-east-1",
+      "eventTime": "1970-01-01T00:00:00.000Z",
+      "eventName": "ObjectCreated:Put",
+      "userIdentity": { "principalId": "EXAMPLE" },
+      "requestParameters": { "sourceIPAddress": "127.0.0.1" },
+      "responseElements": {
+        "x-amz-request-id": "EXAMPLE123456789",
+        "x-amz-id-2": "EXAMPLE123/5678abcdefghijklambdaisawesome/mnopqrstuvwxyzABCDEFGH"
+      },
+      "s3": {
+        "s3SchemaVersion": "1.0",
+        "configurationId": "testConfigRule",
+        "bucket": {
+          "name": "example-bucket",
+          "ownerIdentity": { "principalId": "EXAMPLE" },
+          "arn": "arn:aws:s3:::example-bucket"
+        },
+        "object": {
+          "key": "photos/my+summer%2Bcat%C3%A9.jpg",
+          "size": 1024,
+          "eTag": "0123456789abcdef0123456789abcdef",
+          "sequencer": "0A1B2C3D4E5F678901"
+        }
+      }
+    }
+  ]
+}"#
+
+priv const DELETE: str = r#"{"Records":[{"eventVersion":"2.1","eventSource":"aws:s3","eventName":"ObjectRemoved:Delete","s3":{"bucket":{"name":"b"},"object":{"key":"old.txt","versionId":"v1","sequencer":"00"}}}]}"#
+
+test "a put notification decodes" {
+    let e = std.json.decode<Event>(PUT)?
+    assert e.records.len() == 1
+    let r = e.records[0].clone()
+    assert r.is_created() && !r.is_removed()
+    assert r.bucket() == "example-bucket"
+    assert r.s3.object.size == .Some(1024)
+    assert r.s3.object.e_tag == .Some("0123456789abcdef0123456789abcdef")
+    assert r.request_parameters.source_ip_address == "127.0.0.1"
+    assert r.response_elements.request_id == "EXAMPLE123456789"
+    assert r.s3.configuration_id == "testConfigRule"
+}
+
+test "object keys are URL-decoded" {
+    let e = std.json.decode<Event>(PUT)?
+    assert e.records[0].key()? == "photos/my summer+caté.jpg"
+}
+
+test "a delete notification has no size" {
+    let e = std.json.decode<Event>(DELETE)?
+    let r = e.records[0].clone()
+    assert r.is_removed()
+    assert r.s3.object.size.is_none()
+    assert r.s3.object.version_id == .Some("v1")
+    assert r.key()? == "old.txt"
+}

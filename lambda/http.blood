@@ -1,0 +1,164 @@
+namespace lambda.http
+
+/// Which API Gateway payload format a request came in, so the response goes back in the same.
+@derive(Copy, Show, Eq)
+pub enum Format {
+    /// REST APIs, and HTTP APIs set to payload format 1.0.
+    V1
+    /// HTTP APIs (payload format 2.0) and Lambda function URLs.
+    V2
+}
+
+/// An HTTP request from API Gateway or a function URL, in one shape for both payload formats.
+@derive(Show, Eq)
+pub struct Request {
+    /// `GET`, `POST`, ...
+    pub method: str
+    /// The path, without the query string.
+    pub path: str
+    /// The query string as sent, without the `?`.
+    pub raw_query: str = ""
+    /// Query parameters, decoded, in order; a repeated name appears once per value.
+    pub query: Vec<(str, str)> = []
+    /// Headers with lower-case names, in order; a repeated name appears once per value.
+    pub headers: Vec<(str, str)> = []
+    /// `name=value` cookies.
+    pub cookies: Vec<str> = []
+    /// Values for the route's `{name}` parameters.
+    pub path_params: Map<str, str> = Map.new()
+    pub stage_vars: Map<str, str> = Map.new()
+    /// The body, base64-decoded if API Gateway encoded it.
+    pub body: Vec<u8> = []
+    pub source_ip: str = ""
+    pub user_agent: str = ""
+    /// API Gateway's request ID (not the Lambda one, which is in `lambda.Context`).
+    pub request_id: str = ""
+    pub stage: str = ""
+    /// The matched route: `GET /items/{id}` (format 2.0) or `/items/{id}` (format 1.0).
+    pub route: str = ""
+    /// The authorizer's output (JWT claims, IAM identity, Lambda authorizer context), if any.
+    pub authorizer: Option<std.json.Value> = .None
+    pub format: Format = .V2
+}
+
+/// The first value of header `name`, ignoring case.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    lookup(r.headers, name.lower())
+}
+
+/// The first value of query parameter `name`.
+pub fn Request.query_param(r: Request, name: str) -> Option<str> {
+    lookup(r.query, name)
+}
+
+/// The value of route parameter `name`, such as `id` in `/items/{id}`.
+pub fn Request.path_param(r: Request, name: str) -> Option<str> {
+    r.path_params.lookup(name)
+}
+
+/// The value of cookie `name`.
+pub fn Request.cookie(r: Request, name: str) -> Option<str> {
+    for c in r.cookies {
+        if (try c.find("=")) is .Ok(eq) {
+            let k: view str = c[0..eq]
+            if k.trim() == name {
+                let v: view str = c[eq + 1..]
+                return .Some(v.trim())
+            }
+        }
+    }
+    .None
+}
+
+/// The body as UTF-8 text.
+pub fn Request.text(r: Request) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(r.body)?
+}
+
+/// The body decoded as JSON.
+pub fn Request.json<T: std.Json>(r: Request) -> T fails { std.json.Bad } {
+    std.json.decode_bytes<T>(r.body)?
+}
+
+priv fn lookup(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in pairs {
+        if p.0 == name { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+/// An HTTP response to send back through API Gateway or a function URL.
+@derive(Show, Eq)
+pub struct Response {
+    pub status: u16 = 200
+    /// Headers in order; repeat a name to send it more than once.
+    pub headers: Vec<(str, str)> = []
+    /// `Set-Cookie` values.
+    pub cookies: Vec<str> = []
+    pub body: Vec<u8> = []
+}
+
+/// An empty response.
+pub fn Response.new(status: u16) -> Response {
+    Response { status }
+}
+
+/// A `text/plain` response.
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response {
+        status
+        headers: [("content-type", "text/plain; charset=utf-8")]
+        body: std.bytes.of_str(body)
+    }
+}
+
+/// An `application/json` response.
+pub fn Response.json<T: std.Json>(status: u16, value: T) -> Response {
+    Response {
+        status
+        headers: [("content-type", "application/json")]
+        body: std.bytes.of_str(std.json.encode(value))
+    }
+}
+
+/// A response with raw bytes; binary bodies are base64-encoded on the way out.
+pub fn Response.bytes(status: u16, content_type: str, move body: Vec<u8>) -> Response {
+    Response { status, headers: [("content-type", content_type.clone())], body }
+}
+
+/// `r` with one more header.
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+/// `r` with one more `Set-Cookie`.
+pub fn Response.with_cookie(move r: Response, cookie: str) -> Response {
+    r.cookies.push(cookie.clone())
+    r
+}
+
+/// Serves HTTP requests from API Gateway (REST or HTTP APIs) or a function URL.
+///
+/// ```blood
+/// lambda.http.serve { req, ctx => try route(req, ctx) }
+/// ```
+///
+/// A handler failure is reported to Lambda as the invocation's error, which API Gateway
+/// turns into a 5xx; return a `Response` for errors the caller should see.
+pub fn serve<E: Show>(handler: (Request, lambda.Context) -> Result<Response, E>) needs { lambda.Runtime, std.sys.Stdio } fails { lambda.RuntimeError } {
+    lambda.run_raw { payload, ctx => handle(payload, ctx, handler) }?
+}
+
+/// One request through `handler`, as `serve` does it: decode, call, encode.
+priv fn handle<E: Show>(payload: [u8], ctx: lambda.Context, handler: (Request, lambda.Context) -> Result<Response, E>) -> Result<Vec<u8>, lambda.ErrorReport> {
+    let req = match try decode(payload) {
+        .Ok(r) => r
+        .Err(bad) => return .Err(lambda.invalid_event(bad, payload))
+    }
+    let format = req.format
+    match handler(req, ctx) {
+        .Ok(resp) => .Ok(std.bytes.of_str(encode(resp, format)))
+        .Err(e) => .Err(lambda.ErrorReport.from(e))
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "resource": "/todos/{id}",
+  "path": "/todos/7",
+  "httpMethod": "GET",
+  "headers": { "Accept": "application/json" },
+  "multiValueHeaders": { "Accept": ["application/json"] },
+  "queryStringParameters": null,
+  "multiValueQueryStringParameters": null,
+  "pathParameters": { "id": "7" },
+  "stageVariables": null,
+  "requestContext": { "accountId": "123456789012", "apiId": "abc", "resourcePath": "/todos/{id}", "stage": "prod", "requestId": "r-1", "identity": { "sourceIp": "203.0.113.1" } },
+  "body": null,
+  "isBase64Encoded": false
+}

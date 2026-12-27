@@ -1,0 +1,58 @@
+namespace lambda.wire
+
+priv fn done(buf: [u8]) -> Response fails { lambda.RuntimeError } {
+    match parse(buf, false, 1024)? {
+        .Done(r) => r
+        .Incomplete => fail lambda.RuntimeError.Protocol { detail: "incomplete" }
+    }
+}
+
+test "a GET request carries no body framing" {
+    let req = request("GET", "127.0.0.1:9001", "/2018-06-01/runtime/invocation/next", [], [])
+    assert req.to_str()? == "GET /2018-06-01/runtime/invocation/next HTTP/1.1\r\nHost: 127.0.0.1:9001\r\nUser-Agent: blood-lambda/0.1\r\nConnection: close\r\n\r\n"
+}
+
+test "a POST request sends its length and body" {
+    let req = request("POST", "h", "/r", [("Content-Type", "application/json")], b"{}")
+    assert req.to_str()?.ends_with("Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+}
+
+test "a Content-Length body is read exactly" {
+    let r = done(b"HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: abc\r\nContent-Length: 5\r\n\r\nhello")?
+    assert r.status == 200
+    assert r.header("lambda-runtime-aws-request-id") == .Some("abc")
+    assert r.body == b"hello"
+}
+
+test "a short body waits for more bytes, and fails at EOF" {
+    let partial: [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel"
+    assert parse(partial, false, 1024)? is .Incomplete
+    assert (try parse(partial, true, 1024)).is_err()
+}
+
+test "a split head waits for more bytes" {
+    assert parse(b"HTTP/1.1 202 Accepted\r\nContent-Len", false, 1024)? is .Incomplete
+}
+
+test "a chunked body is reassembled" {
+    let r = done(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-Trailer: t\r\n\r\n")?
+    assert r.body == b"Wikipedia"
+}
+
+test "a partial chunked body is incomplete" {
+    assert parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWi", false, 1024)? is .Incomplete
+    assert parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n", false, 1024)? is .Incomplete
+}
+
+test "an unframed body runs to EOF" {
+    let buf: [u8] = b"HTTP/1.1 202 Accepted\r\n\r\n{\"status\":\"OK\"}"
+    assert parse(buf, false, 1024)? is .Incomplete
+    assert parse(buf, true, 1024)? is .Done(r) && r.status == 202 && r.body == b"{\"status\":\"OK\"}"
+}
+
+test "oversized and malformed responses are refused" {
+    assert (try parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n", false, 1024)).is_err()
+    assert (try parse(b"SPDY/3 200 OK\r\n\r\n", false, 1024)).is_err()
+    assert (try parse(b"HTTP/1.1 2x0 OK\r\n\r\n", false, 1024)).is_err()
+    assert (try parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", false, 1024)).is_err()
+}

@@ -1,0 +1,64 @@
+namespace lambda
+
+/// What Lambda sends a function configured as an asynchronous invocation's destination: the
+/// original event, how the invocation ended, and what it returned or the error it raised.
+///
+/// ```blood
+/// lambda.run_async { r: lambda.InvocationRecord, ctx => try on_done(r, ctx) }
+/// ```
+@derive(std.Json, Show, Eq)
+pub struct InvocationRecord {
+    @std.Json(rename_all: "camelCase") pub version: str = ""
+    /// When the invocation ended, in ISO 8601.
+    pub timestamp: str = ""
+    pub request_context: RecordRequest = RecordRequest {}
+    /// The event the function was invoked with.
+    pub request_payload: std.json.Value = .Null
+    pub response_context: RecordResponse = RecordResponse {}
+    /// What the function returned, or its `ErrorReport` when it failed.
+    pub response_payload: std.json.Value = .Null
+}
+
+@derive(std.Json, Show, Eq)
+pub struct RecordRequest {
+    /// The asynchronous invocation's request ID.
+    @std.Json(rename_all: "camelCase") pub request_id: str = ""
+    pub function_arn: str = ""
+    /// `Success`, `RetriesExhausted` or `EventAgeExceeded`.
+    pub condition: str = ""
+    pub approximate_invoke_count: u64 = 0
+}
+
+@derive(std.Json, Show, Eq)
+pub struct RecordResponse {
+    @std.Json(rename_all: "camelCase") pub status_code: u16 = 0
+    pub executed_version: str = ""
+    /// `Handled` or `Unhandled` when the function failed; absent when it succeeded.
+    pub function_error: Option<str> = .None
+}
+
+/// Whether the invocation succeeded (the record came from an on-success destination).
+pub fn InvocationRecord.succeeded(r: InvocationRecord) -> bool {
+    r.request_context.condition == "Success" && r.response_context.function_error.is_none()
+}
+
+/// The original event, decoded as `T`.
+pub fn InvocationRecord.request<T: std.Json>(r: InvocationRecord) -> T fails { std.json.Bad } {
+    std.json.decode<T>(std.json.encode(r.request_payload))?
+}
+
+/// What the function returned, decoded as `T`.
+pub fn InvocationRecord.response<T: std.Json>(r: InvocationRecord) -> T fails { std.json.Bad } {
+    std.json.decode<T>(std.json.encode(r.response_payload))?
+}
+
+/// The error the function raised, if it failed.
+pub fn InvocationRecord.error(r: InvocationRecord) -> Option<ErrorReport> {
+    if r.succeeded() { return .None }
+    let text = std.json.encode(r.response_payload)
+    let decoded = try std.json.decode<ErrorReport>(text)
+    match decoded {
+        .Ok(report) => .Some(report)
+        .Err(_) => .Some(ErrorReport.new(r.response_context.function_error ?? "Error", text))
+    }
+}

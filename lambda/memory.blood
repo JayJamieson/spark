@@ -1,0 +1,126 @@
+namespace lambda
+
+/// What a handler told the runtime about one invocation, as `Runtime.Memory` records it.
+@derive(Show, Eq)
+pub enum Outcome {
+    /// `respond`: the invocation succeeded with `body`.
+    Response { request_id: str, body: Vec<u8> }
+    /// `respond_error`: the invocation failed.
+    Error { request_id: str, report: ErrorReport }
+    /// `init_error`: the function could not start.
+    InitError { report: ErrorReport }
+}
+
+/// The response body as text, or `.None` for an error outcome or a body that is not UTF-8.
+pub fn Outcome.text(o: Outcome) -> Option<str> {
+    if o is .Response { body, .. } {
+        return (try std.text.from_utf8_slice(body)).ok()
+    }
+    .None
+}
+
+/// The error report, or `.None` for a successful response.
+pub fn Outcome.report(o: Outcome) -> Option<ErrorReport> {
+    match o {
+        .Error { report, .. } => .Some(report.clone())
+        .InitError { report } => .Some(report.clone())
+        .Response { .. } => .None
+    }
+}
+
+/// Queues invocations for `Runtime.Memory` and reads back what the handler answered.
+pub service RuntimeCtrl {
+    /// Queues one invocation; `next` hands them out in the order they were queued.
+    fn push(move inv: Invocation);
+    /// Everything the handler reported so far, in order.
+    fn outcomes() -> Vec<Outcome>;
+    /// How many invocations have been queued since the layer started.
+    fn pushed() -> u64;
+}
+
+/// Queues a JSON payload with a fresh request ID (`req-1`, `req-2`, ...) and a test context.
+pub fn RuntimeCtrl.invoke(payload: str) needs { RuntimeCtrl } {
+    let n = RuntimeCtrl.pushed()
+    RuntimeCtrl.push(Invocation {
+        payload: std.bytes.of_str(payload)
+        context: Context.test("req-${n + 1}")
+    })
+}
+
+/// The outcome reported for `request_id`, if the handler has answered it.
+pub fn RuntimeCtrl.outcome(request_id: str) -> Option<Outcome> needs { RuntimeCtrl } {
+    for o in RuntimeCtrl.outcomes() {
+        let id = match o {
+            .Response { request_id: r, .. } => r.clone()
+            .Error { request_id: r, .. } => r.clone()
+            .InitError { .. } => ""
+        }
+        if id == request_id { return .Some(o.clone()) }
+    }
+    .None
+}
+
+/// A context like the one Lambda sends, with fixed function details, for tests.
+pub fn Context.test(request_id: str) -> Context {
+    Context {
+        request_id: request_id.clone()
+        deadline_ms: 4_102_444_800_000
+        invoked_function_arn: "arn:aws:lambda:us-east-1:123456789012:function:test"
+        function_name: "test"
+        function_version: "$$LATEST"
+        memory_mb: 128
+        log_group: "/aws/lambda/test"
+        log_stream: "2026/01/01/[$$LATEST]0123456789abcdef"
+        aws_region: "us-east-1"
+    }
+}
+
+priv struct MemoryState {
+    /// Queued invocations, oldest first.
+    queue: Vec<Invocation> = []
+    outcomes: Vec<Outcome> = []
+    pushed: u64 = 0
+}
+
+/// An in-memory Runtime API for tests. Queue invocations with `RuntimeCtrl`, call `lambda.run`,
+/// which returns once the queue is empty, then check `RuntimeCtrl.outcomes()`.
+pub layer Runtime.Memory: Runtime, RuntimeCtrl {
+    let store: Shared<Mutex<MemoryState>> = Shared.new_mutex<MemoryState>(MemoryState {})
+
+    fn next() -> Option<Invocation> fails { RuntimeError } {
+        Shared.with_mutex(store, { mut st =>
+            st.queue.reverse()
+            let oldest = (try st.queue.pop()).ok()
+            st.queue.reverse()
+            oldest
+        })
+    }
+    fn respond(request_id: str, body: [u8]) fails { RuntimeError } {
+        Shared.with_mutex(store, { mut st =>
+            st.outcomes.push(Outcome.Response { request_id: request_id.clone(), body: body.to_vec() })
+        })
+    }
+    fn respond_error(request_id: str, report: ErrorReport) fails { RuntimeError } {
+        Shared.with_mutex(store, { mut st =>
+            st.outcomes.push(Outcome.Error { request_id: request_id.clone(), report: report.clone() })
+        })
+    }
+    fn init_error(report: ErrorReport) fails { RuntimeError } {
+        Shared.with_mutex(store, { mut st =>
+            st.outcomes.push(Outcome.InitError { report: report.clone() })
+        })
+    }
+
+    fn push(move inv: Invocation) {
+        Shared.with_mutex(store, { mut st =>
+            st.queue.push(move inv)
+            st.pushed += 1
+        })
+    }
+    fn pushed() -> u64 {
+        Shared.with_mutex(store, { mut st => st.pushed })
+    }
+    fn outcomes() -> Vec<Outcome> {
+        Shared.with_mutex(store, { mut st => st.outcomes.clone() })
+    }
+}

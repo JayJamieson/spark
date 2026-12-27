@@ -1,0 +1,89 @@
+namespace http_api
+
+/// A small JSON API behind an API Gateway HTTP API or a function URL. The same binary also
+/// serves a REST API (payload format 1.0): `lambda.http.serve` answers in the request's format.
+@derive(std.Json)
+pub struct Todo {
+    pub id: u64
+    pub title: str
+    pub done: bool = false
+}
+
+@derive(std.Json)
+pub struct NewTodo {
+    pub title: str
+}
+
+@derive(std.Json)
+pub struct Problem {
+    pub error: str
+}
+
+pub fn route(req: lambda.http.Request, ctx: lambda.Context) -> lambda.http.Response {
+    let segments: Vec<str> = []
+    for s in move req.path.split("/") {
+        if !s.is_empty() { segments.push(move s) }
+    }
+    let method: view str = req.method
+    if segments.is_empty() {
+        return lambda.http.Response.text(200, "blood on lambda: try GET /todos/1 or POST /todos\n")
+    }
+    if segments[0] != "todos" { return problem(404, "no route for ${req.path}") }
+    match segments.len() {
+        1 if method == "GET" => {
+            let todos: Vec<Todo> = [Todo { id: 1, title: "write a runtime", done: true }]
+            lambda.http.Response.json(200, todos)
+        }
+        1 if method == "POST" => {
+            let draft = req.json<NewTodo>() catch {
+                std.json.Bad { .. } => return problem(422, "body must be {\"title\": \"...\"}")
+            }
+            lambda.http.Response.json(201, Todo { id: 2, title: draft.title })
+                .with_header("location", "/todos/2")
+                .with_header("x-request-id", ctx.request_id)
+        }
+        2 if method == "GET" => {
+            let id = std.num.parse_u64(segments[1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return problem(400, "todo id must be a number")
+            }
+            lambda.http.Response.json(200, Todo { id, title: "todo $id" })
+        }
+        _ => problem(405, "${req.method} is not allowed on ${req.path}")
+    }
+}
+
+priv fn problem(status: u16, message: str) -> lambda.http.Response {
+    lambda.http.Response.json(status, Problem { error: message.clone() })
+}
+
+pub fn main() fails { lambda.RuntimeError } {
+    provide { std.sys.Host, lambda.Runtime.Live } {
+        lambda.http.serve { req, ctx => lambda.ok(route(req, ctx)) }?
+    }
+}
+
+priv fn call(method: str, path: str, body: str) -> lambda.http.Response {
+    let req = lambda.http.Request { method: method.clone(), path: path.clone(), body: std.bytes.of_str(body) }
+    route(req, lambda.Context.test("req-1"))
+}
+
+test "serve answers through the runtime" {
+    provide { lambda.Runtime.Memory, std.sys.Stdio.Null } {
+        lambda.RuntimeCtrl.invoke(r#"{"version":"2.0","rawPath":"/todos/7","requestContext":{"http":{"method":"GET","path":"/todos/7"}}}"#)
+        lambda.http.serve { req, ctx => lambda.ok(route(req, ctx)) }?
+        assert lambda.RuntimeCtrl.outcomes()[0].text() == .Some(r#"{"statusCode":200,"headers":{"content-type":"application/json"},"body":"{\"id\":7,\"title\":\"todo 7\",\"done\":false}","isBase64Encoded":false}"#)
+    }
+}
+
+test "routes answer with JSON" {
+    let list = call("GET", "/todos", "")
+    assert list.status == 200
+    let made = call("POST", "/todos", r#"{"title":"ship it"}"#)
+    assert made.status == 201
+    assert made.body == std.bytes.of_str(r#"{"id":2,"title":"ship it","done":false}"#)
+    assert made.headers.contains(("location", "/todos/2"))
+    assert call("POST", "/todos", "nope").status == 422
+    assert call("GET", "/todos/x", "").status == 400
+    assert call("DELETE", "/todos/1", "").status == 405
+    assert call("GET", "/nope", "").status == 404
+}

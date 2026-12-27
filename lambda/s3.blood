@@ -1,0 +1,100 @@
+namespace lambda.s3
+
+/// An Amazon S3 event notification: one or more records about objects that changed.
+///
+/// ```blood
+/// lambda.run_async { e: lambda.s3.Event, ctx => try on_upload(e, ctx) }
+/// ```
+@derive(std.Json, Show, Eq)
+pub struct Event {
+    @std.Json(rename: "Records") pub records: Vec<Record> = []
+}
+
+/// One change to one object.
+@derive(std.Json, Show, Eq)
+pub struct Record {
+    @std.Json(rename_all: "camelCase") pub event_version: str = ""
+    pub event_source: str = ""
+    pub aws_region: str = ""
+    /// When S3 finished the request, in ISO 8601 (`2026-01-01T12:00:00.000Z`).
+    pub event_time: str = ""
+    /// What happened, such as `ObjectCreated:Put` or `ObjectRemoved:Delete`.
+    pub event_name: str = ""
+    pub user_identity: Identity = Identity {}
+    pub request_parameters: RequestParameters = RequestParameters {}
+    pub response_elements: ResponseElements = ResponseElements {}
+    pub s3: Entity = Entity {}
+}
+
+/// Whether the record is about a new or overwritten object (`ObjectCreated:*`).
+pub fn Record.is_created(r: Record) -> bool {
+    r.event_name.starts_with("ObjectCreated:")
+}
+
+/// Whether the record is about a deleted object or a delete marker (`ObjectRemoved:*`).
+pub fn Record.is_removed(r: Record) -> bool {
+    r.event_name.starts_with("ObjectRemoved:")
+}
+
+/// The bucket's name.
+pub fn Record.bucket(r: Record) -> str {
+    r.s3.bucket.name.clone()
+}
+
+/// The object key, decoded (`photos/my+cat.jpg` arrives as `photos/my%2Bcat.jpg`, and a space
+/// as `+`).
+pub fn Record.key(r: Record) -> str fails { std.Malformed } {
+    r.s3.object.decoded_key()?
+}
+
+@derive(std.Json, Show, Eq)
+pub struct Identity {
+    @std.Json(rename_all: "camelCase") pub principal_id: str = ""
+}
+
+@derive(std.Json, Show, Eq)
+pub struct RequestParameters {
+    @std.Json(rename: "sourceIPAddress") pub source_ip_address: str = ""
+}
+
+@derive(std.Json, Show, Eq)
+pub struct ResponseElements {
+    @std.Json(rename: "x-amz-request-id") pub request_id: str = ""
+    @std.Json(rename: "x-amz-id-2") pub id_2: str = ""
+}
+
+@derive(std.Json, Show, Eq)
+pub struct Entity {
+    @std.Json(rename_all: "camelCase") pub s3_schema_version: str = ""
+    /// The ID of the bucket notification configuration that matched.
+    pub configuration_id: str = ""
+    pub bucket: Bucket = Bucket {}
+    pub object: Object = Object {}
+}
+
+@derive(std.Json, Show, Eq)
+pub struct Bucket {
+    @std.Json(rename_all: "camelCase") pub name: str = ""
+    pub owner_identity: Identity = Identity {}
+    pub arn: str = ""
+}
+
+@derive(std.Json, Show, Eq)
+pub struct Object {
+    /// The key as S3 sent it, URL-encoded. Use `decoded_key` for the real key.
+    @std.Json(rename_all: "camelCase") pub key: str = ""
+    /// Size in bytes; absent on delete events.
+    pub size: Option<u64> = .None
+    pub e_tag: Option<str> = .None
+    /// Set when the bucket has versioning on.
+    pub version_id: Option<str> = .None
+    /// Orders events for the same key: compare as hex strings of equal length.
+    pub sequencer: str = ""
+}
+
+/// The object key with its URL encoding removed.
+pub fn Object.decoded_key(o: Object) -> str fails { std.Malformed } {
+    let out = ""
+    std.enc.push_percent_decode_form(mut out, o.key)?
+    out
+}

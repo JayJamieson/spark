@@ -1,0 +1,154 @@
+namespace lambda.http
+
+/// Payload format 2.0, after the example in the API Gateway developer guide.
+priv const V2_EVENT: str = r#"{
+  "version": "2.0",
+  "routeKey": "POST /items/{id}",
+  "rawPath": "/my/items/42",
+  "rawQueryString": "tag=a&tag=b%20c&flag",
+  "cookies": ["session=abc123", "theme=dark"],
+  "headers": { "Content-Type": "application/json", "x-forwarded-for": "198.51.100.7" },
+  "queryStringParameters": { "tag": "a,b c", "flag": "" },
+  "pathParameters": { "id": "42" },
+  "stageVariables": { "env": "dev" },
+  "requestContext": {
+    "accountId": "123456789012",
+    "apiId": "api-id",
+    "authorizer": { "jwt": { "claims": { "sub": "user-1" }, "scopes": null } },
+    "domainName": "id.execute-api.us-east-1.amazonaws.com",
+    "domainPrefix": "id",
+    "http": {
+      "method": "POST",
+      "path": "/my/items/42",
+      "protocol": "HTTP/1.1",
+      "sourceIp": "198.51.100.7",
+      "userAgent": "curl/8.0"
+    },
+    "requestId": "id-1",
+    "routeKey": "POST /items/{id}",
+    "stage": "$default",
+    "time": "12/Mar/2026:19:03:58 +0000",
+    "timeEpoch": 1773342238000
+  },
+  "body": "eyJuYW1lIjoid2lkZ2V0In0=",
+  "isBase64Encoded": true
+}"#
+
+/// Payload format 1.0 from a REST API, with the nulls API Gateway sends for empty parts.
+priv const V1_EVENT: str = r#"{
+  "resource": "/items/{id}",
+  "path": "/items/42",
+  "httpMethod": "GET",
+  "headers": { "Accept": "*/*", "Cookie": "session=abc123; theme=dark" },
+  "multiValueHeaders": { "Accept": ["*/*"], "Cookie": ["session=abc123; theme=dark"], "X-Multi": ["1", "2"] },
+  "queryStringParameters": { "q": "a b" },
+  "multiValueQueryStringParameters": { "q": ["a b"], "page": ["2"] },
+  "pathParameters": { "id": "42" },
+  "stageVariables": null,
+  "requestContext": {
+    "accountId": "123456789012",
+    "apiId": "api-id",
+    "resourcePath": "/items/{id}",
+    "stage": "prod",
+    "requestId": "id-1",
+    "identity": { "sourceIp": "203.0.113.9", "userAgent": "curl/8.0" },
+    "authorizer": null
+  },
+  "body": null,
+  "isBase64Encoded": false
+}"#
+
+@derive(std.Json)
+priv struct Item { name: str }
+
+test "a format 2.0 request decodes" {
+    let r = decode(V2_EVENT)?
+    assert r.format == .V2
+    assert r.method == "POST"
+    assert r.path == "/my/items/42"
+    assert r.route == "POST /items/{id}"
+    assert r.path_param("id") == .Some("42")
+    assert r.header("content-type") == .Some("application/json")
+    assert r.header("X-Forwarded-For") == .Some("198.51.100.7")
+    assert r.query == [("tag", "a"), ("tag", "b c"), ("flag", "")]
+    assert r.cookie("theme") == .Some("dark")
+    assert r.source_ip == "198.51.100.7"
+    assert r.stage_vars.lookup("env") == .Some("dev")
+    assert r.text()? == r#"{"name":"widget"}"#
+    assert r.json<Item>()?.name == "widget"
+    assert r.authorizer.is_some()
+}
+
+test "a format 1.0 request decodes" {
+    let r = decode(V1_EVENT)?
+    assert r.format == .V1
+    assert r.method == "GET"
+    assert r.path == "/items/42"
+    assert r.route == "/items/{id}"
+    assert r.query_param("q") == .Some("a b")
+    assert r.query_param("page") == .Some("2")
+    assert r.raw_query == "q=a%20b&page=2"
+    assert r.header("x-multi") == .Some("1")
+    assert r.cookies == ["session=abc123", "theme=dark"]
+    assert r.cookie("session") == .Some("abc123")
+    assert r.source_ip == "203.0.113.9"
+    assert r.body.is_empty()
+    assert r.stage_vars.len() == 0
+}
+
+test "a function URL request with no optional parts decodes" {
+    let r = decode(r#"{"version":"2.0","rawPath":"/","requestContext":{"http":{"method":"GET","path":"/"}}}"#)?
+    assert r.method == "GET" && r.path == "/" && r.query.is_empty() && r.body.is_empty()
+}
+
+test "a format 2.0 response joins repeated headers" {
+    let resp = Response.text(201, "made")
+        .with_header("x-a", "1")
+        .with_header("x-a", "2")
+        .with_cookie("session=abc; HttpOnly")
+    assert encode(resp, .V2) == r#"{"statusCode":201,"headers":{"content-type":"text/plain; charset=utf-8","x-a":"1, 2"},"cookies":["session=abc; HttpOnly"],"body":"made","isBase64Encoded":false}"#
+}
+
+test "a format 1.0 response uses multi-value headers for cookies" {
+    let resp = Response.new(204).with_cookie("a=1").with_cookie("b=2")
+    assert encode(resp, .V1) == r#"{"statusCode":204,"multiValueHeaders":{"set-cookie":["a=1","b=2"]},"body":"","isBase64Encoded":false}"#
+}
+
+test "a binary body is base64-encoded" {
+    let resp = Response.bytes(200, "image/png", [0x89, 'P', 'N', 'G', 0xff])
+    assert encode(resp, .V2) == r#"{"statusCode":200,"headers":{"content-type":"image/png"},"body":"iVBOR/8=","isBase64Encoded":true}"#
+}
+
+test "a JSON response sets its content type" {
+    let resp = Response.json(200, Item { name: "w" })
+    assert resp.headers == [("content-type", "application/json")]
+    assert resp.body == std.bytes.of_str(r#"{"name":"w"}"#)
+}
+
+@derive(Copy, Show)
+priv enum ApiError {
+    Boom
+}
+
+priv fn route(req: Request) -> Response fails { ApiError } {
+    match req.path_param("id") {
+        .Some(id) if id == "0" => fail .Boom
+        .Some(id) => Response.text(200, "item $id")
+        .None => Response.text(404, "no such route")
+    }
+}
+
+test "serve answers in the request's format" {
+    provide { lambda.Runtime.Memory, std.sys.Stdio.Null } {
+        lambda.RuntimeCtrl.invoke(V2_EVENT)
+        lambda.RuntimeCtrl.invoke(V1_EVENT)
+        lambda.RuntimeCtrl.invoke(r#"{"version":"2.0","pathParameters":{"id":"0"}}"#)
+        lambda.RuntimeCtrl.invoke("[1, 2]")
+        serve { req, _ => try route(req) }?
+        let out = lambda.RuntimeCtrl.outcomes()
+        assert out[0].text() == .Some(r#"{"statusCode":200,"headers":{"content-type":"text/plain; charset=utf-8"},"body":"item 42","isBase64Encoded":false}"#)
+        assert out[1].text() == .Some(r#"{"statusCode":200,"multiValueHeaders":{"content-type":["text/plain; charset=utf-8"]},"body":"item 42","isBase64Encoded":false}"#)
+        assert out[2].report() is .Some(r) && r.error_type == "ApiError.Boom"
+        assert out[3].report() is .Some(r) && r.error_type == "Runtime.InvalidEvent"
+    }
+}

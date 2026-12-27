@@ -1,0 +1,7 @@
+Package {
+    name: "s3"
+    version: "0.1.0"
+    entry: "s3.main"
+    caps: [.Net, .Env, .Clock, .Stdio]
+    deps: [Dep { name: "lambda", caps: [.Net, .Env, .Clock, .Stdio] }]
+}

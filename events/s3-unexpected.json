@@ -1,0 +1,1 @@
+{"Records":[{"eventSource":"aws:s3","eventName":"ObjectCreated:Put","s3":{"bucket":{"name":"example-bucket"},"object":{"key":"tmp/scratch.txt","size":3}}}]}

@@ -1,0 +1,158 @@
+namespace lambda
+
+/// One event Lambda handed this execution environment, with its context.
+@derive(Show, Eq)
+pub struct Invocation {
+    pub payload: Vec<u8>
+    pub context: Context
+}
+
+/// What Lambda says about the current invocation and the function serving it.
+@derive(Show, Eq)
+pub struct Context {
+    /// The invocation's request ID (`Lambda-Runtime-Aws-Request-Id`).
+    pub request_id: str
+    /// When the invocation times out, in milliseconds since the Unix epoch.
+    pub deadline_ms: u64 = 0
+    /// The ARN the caller invoked, including any version or alias qualifier.
+    pub invoked_function_arn: str = ""
+    /// The X-Ray tracing header (`Lambda-Runtime-Trace-Id`), when tracing is on.
+    pub trace_id: Option<str> = .None
+    /// Mobile SDK client context, as JSON, when the caller sent one.
+    pub client_context: Option<str> = .None
+    /// Amazon Cognito identity, as JSON, when the caller had one.
+    pub cognito_identity: Option<str> = .None
+    /// The tenant, for functions with tenant isolation.
+    pub tenant_id: Option<str> = .None
+    /// `AWS_LAMBDA_FUNCTION_NAME`.
+    pub function_name: str = ""
+    /// `AWS_LAMBDA_FUNCTION_VERSION`.
+    pub function_version: str = ""
+    /// `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`, in MiB.
+    pub memory_mb: u64 = 0
+    /// `AWS_LAMBDA_LOG_GROUP_NAME`.
+    pub log_group: str = ""
+    /// `AWS_LAMBDA_LOG_STREAM_NAME`.
+    pub log_stream: str = ""
+    /// `AWS_REGION`.
+    pub aws_region: str = ""
+}
+
+/// Time left before Lambda stops this invocation; zero once the deadline has passed.
+pub fn Context.remaining(c: Context) -> std.time.Duration needs { std.sys.Clock } {
+    let now_ms = std.time.wall_ns() / 1_000_000
+    let left = c.deadline_ms.to_i64() - now_ms
+    std.time.millis(if left > 0 { left } else { 0 })
+}
+
+/// The Lambda Runtime API: where invocations come from and where results go.
+///
+/// `Runtime.Live` speaks HTTP to `AWS_LAMBDA_RUNTIME_API` and is the default in a `main`.
+/// Tests provide `Runtime.Memory` instead and drive it with `RuntimeCtrl`.
+pub service Runtime default Runtime.Live {
+    /// Waits for the next invocation. `.None` means no more will come, which only a test
+    /// runtime says; the live one waits for as long as Lambda keeps the environment.
+    fn next() -> Option<Invocation> fails { RuntimeError };
+    /// Sends the invocation's result.
+    fn respond(request_id: str, body: [u8]) fails { RuntimeError };
+    /// Reports that the invocation failed.
+    fn respond_error(request_id: str, report: ErrorReport) fails { RuntimeError };
+    /// Reports that the function could not start. Lambda then ends the environment.
+    fn init_error(report: ErrorReport) fails { RuntimeError };
+}
+
+/// Serves invocations until the runtime runs out of them. Every other entry point is built on
+/// this one; use it directly to choose the exact `errorType` Lambda records.
+///
+/// A handler failure is reported to Lambda as that invocation's error and the loop carries on.
+/// Only a failure to reach the Runtime API ends it.
+pub fn run_raw(handler: ([u8], Context) -> Result<Vec<u8>, ErrorReport>) needs { Runtime, std.sys.Stdio } fails { RuntimeError } {
+    while Runtime.next()? is .Some(inv) {
+        match handler(inv.payload, inv.context) {
+            .Ok(body) => Runtime.respond(inv.context.request_id, body)?
+            .Err(r) => report(inv.context.request_id, r)?
+        }
+    }
+}
+
+/// Serves invocations, passing each payload as raw bytes and sending back the bytes returned.
+pub fn run_bytes<E: Show>(handler: ([u8], Context) -> Result<Vec<u8>, E>) needs { Runtime, std.sys.Stdio } fails { RuntimeError } {
+    run_raw { payload, ctx =>
+        match handler(payload, ctx) {
+            .Ok(body) => .Ok(body)
+            .Err(e) => .Err(ErrorReport.from(e))
+        }
+    }?
+}
+
+/// Serves invocations, decoding each payload as JSON `In` and encoding the result `Out`.
+///
+/// Write the handler as an ordinary function and wrap the call in `try`:
+///
+/// ```blood
+/// lambda.run { order: Order, ctx => try ship(order, ctx) }
+/// ```
+///
+/// A payload that is not a valid `In` is reported as `Runtime.InvalidEvent`.
+pub fn run<In: std.Json, Out: std.Json, E: Show>(handler: (In, Context) -> Result<Out, E>) needs { Runtime, std.sys.Stdio } fails { RuntimeError } {
+    run_raw { payload, ctx =>
+        let event = match try std.json.decode_bytes<In>(payload) {
+            .Ok(ev) => ev
+            .Err(bad) => return .Err(invalid_event(bad, payload))
+        }
+        match handler(event, ctx) {
+            .Ok(out) => .Ok(std.bytes.of_str(std.json.encode(out)))
+            .Err(e) => .Err(ErrorReport.from(e))
+        }
+    }?
+}
+
+/// Like `run` for events whose result nobody reads, such as asynchronous invocations, S3
+/// notifications or queue messages. Lambda receives `null`.
+pub fn run_async<In: std.Json, E: Show>(handler: (In, Context) -> Result<(), E>) needs { Runtime, std.sys.Stdio } fails { RuntimeError } {
+    run_raw { payload, ctx =>
+        let event = match try std.json.decode_bytes<In>(payload) {
+            .Ok(ev) => ev
+            .Err(bad) => return .Err(invalid_event(bad, payload))
+        }
+        match handler(event, ctx) {
+            .Ok(_) => .Ok(b"null")
+            .Err(e) => .Err(ErrorReport.from(e))
+        }
+    }?
+}
+
+/// The error type of a handler that cannot fail. Nothing outside this package can make one.
+@derive(Copy, Show)
+pub struct Never {
+    priv sealed: ()
+}
+
+/// Wraps an infallible handler's result for `run`, `run_async` or `http.serve`:
+///
+/// ```blood
+/// lambda.http.serve { req, ctx => lambda.ok(route(req, ctx)) }
+/// ```
+pub fn ok<T>(move value: T) -> Result<T, Never> {
+    .Ok(value)
+}
+
+/// The report for a payload that does not decode as the handler's event type, saying where in
+/// `payload` decoding stopped.
+pub fn invalid_event(bad: std.json.Bad, payload: [u8]) -> ErrorReport {
+    ErrorReport.new("Runtime.InvalidEvent", "event does not match the handler's type: ${bad.format_in(payload)}")
+}
+
+/// Reports that start-up failed, for a `main` whose set-up work (reading configuration,
+/// say) fails before it can call `run`.
+pub fn fail_init<E: Show>(e: E) needs { Runtime, std.sys.Stdio } fails { RuntimeError } {
+    let r = ErrorReport.from(e)
+    std.sys.Stdio.eprintln("lambda: init failed: ${r.error_type}: ${r.error_message}")
+    Runtime.init_error(r)?
+}
+
+/// Logs a failed invocation to stderr (CloudWatch) and reports it to Lambda.
+priv fn report(request_id: str, r: ErrorReport) needs { Runtime, std.sys.Stdio } fails { RuntimeError } {
+    std.sys.Stdio.eprintln("lambda: invocation $request_id failed: ${r.error_type}: ${r.error_message}")
+    Runtime.respond_error(request_id, r)?
+}

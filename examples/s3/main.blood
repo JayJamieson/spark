@@ -1,0 +1,41 @@
+namespace s3
+
+/// Handles S3 event notifications (`s3:ObjectCreated:*`, `s3:ObjectRemoved:*`): logs one line
+/// per object and refuses keys outside the `uploads/` prefix so the failure shows up in the
+/// function's error metrics and, for asynchronous invocations, its on-failure destination.
+@derive(Show)
+pub enum UploadError {
+    UnexpectedKey { bucket: str, key: str }
+    BadKey { raw: str }
+}
+
+pub fn on_event(e: lambda.s3.Event, ctx: lambda.Context) needs { std.sys.Stdio } fails { UploadError } {
+    for r in e.records {
+        let key = r.key() catch {
+            std.Malformed { .. } => fail .BadKey { raw: r.s3.object.key.clone() }
+        }
+        if !key.starts_with("uploads/") {
+            fail .UnexpectedKey { bucket: r.bucket(), key }
+        }
+        let size = r.s3.object.size ?? 0
+        let verb = if r.is_created() { "stored" } else if r.is_removed() { "removed" } else { r.event_name.clone() }
+        std.sys.Stdio.eprintln("[${ctx.request_id}] $verb s3://${r.bucket()}/$key ($size bytes)")
+    }
+}
+
+pub fn main() fails { lambda.RuntimeError } {
+    provide { std.sys.Host, lambda.Runtime.Live } {
+        lambda.run_async { e: lambda.s3.Event, ctx => try on_event(e, ctx) }?
+    }
+}
+
+test "uploads are accepted and other keys refused" {
+    provide { lambda.Runtime.Memory, std.sys.Stdio.Null } {
+        lambda.RuntimeCtrl.invoke(r#"{"Records":[{"eventName":"ObjectCreated:Put","s3":{"bucket":{"name":"photos"},"object":{"key":"uploads/cat+1.jpg","size":12}}}]}"#)
+        lambda.RuntimeCtrl.invoke(r#"{"Records":[{"eventName":"ObjectCreated:Put","s3":{"bucket":{"name":"photos"},"object":{"key":"tmp/x"}}}]}"#)
+        lambda.run_async { e: lambda.s3.Event, ctx => try on_event(e, ctx) }?
+        let out = lambda.RuntimeCtrl.outcomes()
+        assert out[0].text() == .Some("null")
+        assert out[1].report() is .Some(r) && r.error_type == "UploadError.UnexpectedKey"
+    }
+}

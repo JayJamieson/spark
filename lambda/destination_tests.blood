@@ -1,0 +1,39 @@
+namespace lambda
+
+/// The on-failure record from the Lambda developer guide.
+priv const FAILED: str = r#"{
+  "version": "1.0",
+  "timestamp": "2019-11-14T18:16:05.568Z",
+  "requestContext": {
+    "requestId": "e4b46cbf-b738-xmpl-8880-a18cdf61200e",
+    "functionArn": "arn:aws:lambda:us-east-2:123456789012:function:my-function:$LATEST",
+    "condition": "RetriesExhausted",
+    "approximateInvokeCount": 3
+  },
+  "requestPayload": { "ORDER_IDS": ["9e07af03-ce31-4ff3-xmpl-36dce652cb4f"] },
+  "responseContext": { "statusCode": 200, "executedVersion": "$LATEST", "functionError": "Unhandled" },
+  "responsePayload": { "errorMessage": "RequestId: e4b46cbf Process exited before completing request", "errorType": "Runtime.ExitError" }
+}"#
+
+priv const SUCCEEDED: str = r#"{"version":"1.0","timestamp":"2026-01-01T00:00:00.000Z","requestContext":{"requestId":"r1","functionArn":"arn:x","condition":"Success","approximateInvokeCount":1},"requestPayload":{"name":"ada"},"responseContext":{"statusCode":200,"executedVersion":"$LATEST"},"responsePayload":{"message":"hello ada"}}"#
+
+@derive(std.Json)
+priv struct Orders {
+    @std.Json(rename: "ORDER_IDS") ids: Vec<str>
+}
+
+test "a failed invocation's record carries its error" {
+    let r = std.json.decode<InvocationRecord>(FAILED)?
+    assert !r.succeeded()
+    assert r.request_context.approximate_invoke_count == 3
+    assert r.request<Orders>()?.ids.len() == 1
+    assert r.error() is .Some(e) && e.error_type == "Runtime.ExitError"
+}
+
+test "a successful invocation's record carries its result" {
+    let r = std.json.decode<InvocationRecord>(SUCCEEDED)?
+    assert r.succeeded()
+    assert r.error().is_none()
+    assert r.request<Greeting>()?.name == "ada"
+    assert r.response<Reply>()?.message == "hello ada"
+}

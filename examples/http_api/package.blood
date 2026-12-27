@@ -1,0 +1,7 @@
+Package {
+    name: "http_api"
+    version: "0.1.0"
+    entry: "http_api.main"
+    caps: [.Net, .Env, .Clock, .Stdio]
+    deps: [Dep { name: "lambda", caps: [.Net, .Env, .Clock, .Stdio] }]
+}
