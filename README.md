@@ -91,3 +91,7 @@ Package {
 
 Write a `main` that calls `lambda.run`, `lambda.run_async` or `lambda.http.serve`, then run
 `scripts/build.sh orders`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
